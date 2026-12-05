@@ -257,3 +257,27 @@ MLflow (`--mlflow mlruns`): локальная SQLite-база `mlruns/mlflow.db
 `pairs.jsonl`, `split.json`, `provenance.jsonl`), метрики `tune/…` и `eval/…` по детекторам, пороги,
 артефакты `data/split.json`, `data/pairs.jsonl`, `data/provenance.jsonl`, `experiment.json` и модель
 (`mlflow.sklearn`), тег `feature_schema_version`. Просмотр: `mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db`.
+
+## AnalysisJob (ЛР 3, этап А)
+
+Одна задача связывает принятую сдачу с одним анализатором. Поля модели:
+
+| Поле | Содержание |
+|---|---|
+| `job_id` | UUID задачи |
+| `submission_id`, `submission_hash` | ID сдачи и её `content_hash` |
+| `analyzer_id`, `config_hash` | ID анализатора и хеш конфигурации анализа |
+| `attempt_no` | На этапе А всегда `1` |
+| `status` | `pending`, `running`, `succeeded`, `failed`, `timed_out` или `cancelled` |
+| `created_at`, `started_at`, `finished_at` | Время UTC. Старт и завершение пусты до соответствующего перехода |
+| `error_code` | Код ошибки, если завершение вызвано ошибкой или тайм-аутом |
+
+Из `pending` задача переходит в `running` или `cancelled`. Из `running` возможны `succeeded`,
+`failed`, `timed_out` и `cancelled`. Конечный статус неизменяем. Отчёт доступен через
+`report(job_id)` только после `succeeded`. Отказ `queue_full` оставляет принятую сдачу в репозитории
+и не создаёт задачу.
+
+`job_timeout` означает истечение срока выполнения задачи со старта, включая ожидание модельного
+слота. `model_timeout` означает тайм-аут, объявленный самим модельным клиентом.
+`model_unavailable` означает недоступность клиента, `model_invalid_output` — нарушение формата
+его ответа, `analysis_failed` — прочий сбой анализатора. Ошибки одного задания не отменяют остальные.

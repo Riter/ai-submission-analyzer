@@ -62,3 +62,15 @@ class ConfigError(Exception):
 
 class DataSourceError(Exception):
     """An auxiliary data file (e.g. assignments.json) cannot be loaded."""
+
+
+class ModelTimeoutError(TimeoutError):
+    """A model invocation hit the adapter's own deadline."""
+
+
+class ModelUnavailableError(ConnectionError):
+    """The model adapter could not reach or initialize its model."""
+
+
+class ModelOutputError(ValueError):
+    """The model returned an invalid response."""

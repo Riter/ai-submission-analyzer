@@ -30,6 +30,8 @@ class TokenSimilarityAnalyzer:
         best: PairResult | None = None
         compared = 0
         for other in context.submissions:
+            if context.control is not None:
+                context.control.checkpoint()
             if other.assignment_id != submission.assignment_id or other.student_id == submission.student_id:
                 continue
             compared += 1

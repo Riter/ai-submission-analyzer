@@ -41,4 +41,4 @@ class InMemorySubmissionRepository:
         return len(self._items)
 
     def __iter__(self) -> Iterator[Submission]:
-        return iter(self._items.values())
+        return iter(tuple(self._items.values()))

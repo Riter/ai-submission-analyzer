@@ -15,6 +15,7 @@ from typing import Protocol
 
 from submission_analyzer.analyzers.base import AnalysisContext, build_report
 from submission_analyzer.core.config import Mode, ProcessingConfig
+from submission_analyzer.core.errors import ModelOutputError, ModelTimeoutError, ModelUnavailableError
 from submission_analyzer.core.models import Submission
 from submission_analyzer.core.reports import (
     AnalysisReport,
@@ -26,10 +27,6 @@ from submission_analyzer.core.reports import (
 from submission_analyzer.core.textutils import source_lines
 
 ANALYZER_BASE_VERSION = "0.1.0"
-
-
-class ModelOutputError(ValueError):
-    """The model returned something that does not match the expected structure."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,8 +108,8 @@ class JsonFeedbackFormatter:
     def format(self, raw_output: str, model_input: ModelInput) -> tuple[RubricFeedback, ...]:
         try:
             data = json.loads(raw_output)
-        except json.JSONDecodeError as exc:
-            raise ModelOutputError(f"model output is not valid JSON: {exc.msg}") from exc
+        except (ValueError, TypeError) as exc:
+            raise ModelOutputError(f"model output is not valid JSON: {exc}") from exc
         items = data.get("criteria") if isinstance(data, dict) else None
         if not isinstance(items, list):
             raise ModelOutputError("model output must be an object with a 'criteria' array")
@@ -145,11 +142,14 @@ class JsonFeedbackFormatter:
 
         limits = {EvidenceSource.TEXT: len(model_input.text_lines), EvidenceSource.CODE: len(model_input.code_lines)}
         evidence: list[Evidence] = []
-        for ev in item.get("evidence", []):
+        evidence_items = item.get("evidence", [])
+        if not isinstance(evidence_items, list):
+            raise ModelOutputError(f"malformed evidence for '{criterion_id}'")
+        for ev in evidence_items:
             try:
                 source = EvidenceSource(ev["source"])
                 start, end = int(ev["start_line"]), int(ev["end_line"])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 raise ModelOutputError(f"malformed evidence for '{criterion_id}'") from None
             if not 1 <= start <= end <= limits[source]:
                 raise ModelOutputError(f"evidence {source} {start}-{end} for '{criterion_id}' points outside the submission")
@@ -177,6 +177,17 @@ class ModelStubAnalyzer:
 
     def analyze(self, submission: Submission, context: AnalysisContext) -> AnalysisReport:
         model_input = self._preparer.prepare(submission, context)
-        raw_output = self._client.complete(model_input)
+        if context.control is None:
+            raw_output = self._client.complete(model_input)
+        else:
+            with context.control.model_slots:
+                context.control.checkpoint()
+                try:
+                    raw_output = self._client.complete(model_input)
+                except TimeoutError as exc:
+                    raise ModelTimeoutError(str(exc)) from exc
+                except ConnectionError as exc:
+                    raise ModelUnavailableError(str(exc)) from exc
+                context.control.checkpoint()
         feedback = self._formatter.format(raw_output, model_input)
         return build_report(self, submission, context, rubric_feedback=feedback)

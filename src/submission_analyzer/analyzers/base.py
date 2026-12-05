@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from threading import BoundedSemaphore, Event
 from typing import Any, Protocol
 
 from submission_analyzer.core.config import ProcessingConfig
@@ -25,11 +26,24 @@ class SubmissionReader(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class AnalysisControl:
+    """Cooperative stop signal and shared model limit for threaded analysis."""
+
+    stop_requested: Event
+    model_slots: BoundedSemaphore
+
+    def checkpoint(self) -> None:
+        if self.stop_requested.is_set():
+            raise InterruptedError("analysis stopped")
+
+
+@dataclass(frozen=True, slots=True)
 class AnalysisContext:
     assignment: Assignment
     submissions: SubmissionReader
     config: ProcessingConfig
     config_hash: str
+    control: AnalysisControl | None = None
 
 
 class Analyzer(Protocol):

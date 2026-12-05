@@ -10,6 +10,7 @@
 |----|------|-------|
 | 1 | Приём работ и расширяемые анализаторы | [docs/reports/lab-1.md](docs/reports/lab-1.md) |
 | 2 | Анализ сходства и оценка качества | [docs/reports/lab-2.md](docs/reports/lab-2.md) |
+| 3 | Конкурентная обработка, этап А | [docs/reports/lab-3.md](docs/reports/lab-3.md) |
 
 ## Установка
 
@@ -34,6 +35,21 @@ conda activate python-lab
 pip install -e ".[dev]"
 ```
 
+
+## Ограниченный исполнитель (ЛР 3, этап А)
+
+Внутри запущенного event loop создайте `AnalysisExecutor(service, ExecutionSettings())`,
+где `service` — существующий `AnalysisService` с реестром. Передайте принятую сдачу в
+`submit(submission, analyzer_id)`. По возвращённому `job_id` доступны `get`, `cancel`,
+`await wait(job_id)` и `report`. Закройте исполнитель через `await shutdown()` в `finally`.
+
+Лимиты по умолчанию — три активные задачи и 20 ожидающих, тайм-аут — 30 секунд с момента старта.
+Задачи и отчёты хранятся в памяти экземпляра исполнителя. Запуск и отмена проверяются через pytest:
+
+```bash
+python -m pytest -q tests/test_executor.py
+python scripts/benchmark_executor.py --seed 42 --repeats 3
+```
 
 ## Данные
 

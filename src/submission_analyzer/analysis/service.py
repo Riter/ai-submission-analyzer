@@ -11,6 +11,7 @@ from collections.abc import Mapping
 
 from submission_analyzer.analysis.registry import AnalyzerRegistry
 from submission_analyzer.analyzers import AnalysisContext, Analyzer, SubmissionReader
+from submission_analyzer.analyzers.base import AnalysisControl
 from submission_analyzer.core.config import ProcessingConfig, config_hash
 from submission_analyzer.core.models import Assignment, Submission
 from submission_analyzer.core.reports import AnalysisReport, ReportStatus, invalid_evidence
@@ -26,6 +27,7 @@ class AnalysisService:
     ) -> None:
         # Unknown analyzer ids fail here, before any submission is processed.
         self._analyzers: tuple[Analyzer, ...] = tuple(registry.create(a, config) for a in config.analyzers)
+        self._by_id = {analyzer.analyzer_id: analyzer for analyzer in self._analyzers}
         self._config = config
         self._config_hash = config_hash(config)
         self._assignments = assignments
@@ -53,16 +55,36 @@ class AnalysisService:
     def analyze_all(self) -> list[AnalysisReport]:
         return [report for submission in self._submissions for report in self.analyze(submission)]
 
+    @property
+    def analyzer_ids(self) -> tuple[str, ...]:
+        return tuple(self._by_id)
+
+    def analyze_one(
+        self, submission: Submission, analyzer_id: str, control: AnalysisControl
+    ) -> AnalysisReport:
+        """Run one analyzer and let the job executor classify adapter exceptions."""
+        analyzer = self._by_id[analyzer_id]
+        assignment = self._assignments.get(submission.assignment_id)
+        if assignment is None:
+            return self._failed(analyzer, submission, f"assignment '{submission.assignment_id}' is not loaded")
+        context = AnalysisContext(assignment, self._submissions, self._config, self._config_hash, control)
+        control.checkpoint()
+        return self._checked_report(analyzer, submission, context)
+
     def _run(self, analyzer: Analyzer, submission: Submission, context: AnalysisContext) -> AnalysisReport:
         try:
-            report = analyzer.analyze(submission, context)
+            return self._checked_report(analyzer, submission, context)
         except Exception as exc:  # noqa: BLE001 — isolate any analyzer failure
             return self._failed(analyzer, submission, f"{type(exc).__name__}: {exc}")
 
+    def _checked_report(self, analyzer: Analyzer, submission: Submission, context: AnalysisContext) -> AnalysisReport:
+        report = analyzer.analyze(submission, context)
         if not isinstance(report, AnalysisReport):
             return self._failed(analyzer, submission, f"analyzer returned {type(report).__name__}, not AnalysisReport")
         if (report.analyzer_id, report.submission_id) != (analyzer.analyzer_id, submission.submission_id):
             return self._failed(analyzer, submission, "report does not belong to this analyzer/submission")
+        if (report.config_hash, report.content_hash) != (self._config_hash, submission.content_hash):
+            return self._failed(analyzer, submission, "report hashes do not match the analysis input")
         problems = invalid_evidence(report, submission)
         if problems:
             return self._failed(analyzer, submission, "invalid evidence: " + "; ".join(problems))
