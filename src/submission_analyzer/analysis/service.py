@@ -8,6 +8,7 @@ and never branches on a concrete analyzer class.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from hashlib import sha256
 
 from submission_analyzer.analysis.registry import AnalyzerRegistry
 from submission_analyzer.analyzers import AnalysisContext, Analyzer, SubmissionReader
@@ -24,12 +25,15 @@ class AnalysisService:
         config: ProcessingConfig,
         assignments: Mapping[str, Assignment],
         submissions: SubmissionReader,
+        *, revision: str | None = None,
     ) -> None:
         # Unknown analyzer ids fail here, before any submission is processed.
         self._analyzers: tuple[Analyzer, ...] = tuple(registry.create(a, config) for a in config.analyzers)
         self._by_id = {analyzer.analyzer_id: analyzer for analyzer in self._analyzers}
         self._config = config
         self._config_hash = config_hash(config)
+        if revision is not None:
+            self._config_hash = "sha256:" + sha256(f"{self._config_hash}:{revision}".encode()).hexdigest()
         self._assignments = assignments
         self._submissions = submissions
 

@@ -102,18 +102,24 @@ class PairClassifier:
         """
         if not self._fitted:
             raise ExperimentError("the classifier must be fitted on the tuning set first")
-        if not rows:
-            return []
-        try:
-            raw = self.estimator.predict_proba([vectorize(row.features) for row in rows])
-            matrix = [list(map(float, line)) for line in raw]
-        except (TypeError, ValueError) as exc:
-            raise ClassifierOutputError(f"classifier output is not a probability matrix: {exc}") from exc
-        if len(matrix) != len(rows) or any(len(line) != 2 for line in matrix):
-            raise ClassifierOutputError(
-                f"classifier returned shape {len(matrix)}x{len(matrix[0]) if matrix else 0}, expected {len(rows)}x2"
-            )
-        return [line[1] if all(math.isfinite(p) and 0.0 <= p <= 1.0 for p in line) else None for line in matrix]
+        return predict_probabilities(self.estimator, [row.features for row in rows])
+
+
+def predict_probabilities(
+    estimator: ProbabilityEstimator, rows: Sequence[Mapping[str, float | None]],
+) -> list[float | None]:
+    if not rows:
+        return []
+    try:
+        raw = estimator.predict_proba([vectorize(row) for row in rows])
+        matrix = [list(map(float, line)) for line in raw]
+    except (TypeError, ValueError) as exc:
+        raise ClassifierOutputError(f"classifier output is not a probability matrix: {exc}") from exc
+    if len(matrix) != len(rows) or any(len(line) != 2 for line in matrix):
+        raise ClassifierOutputError(
+            f"classifier returned shape {len(matrix)}x{len(matrix[0]) if matrix else 0}, expected {len(rows)}x2"
+        )
+    return [line[1] if all(math.isfinite(p) and 0.0 <= p <= 1.0 for p in line) else None for line in matrix]
 
 
 def classify_with_fallback(

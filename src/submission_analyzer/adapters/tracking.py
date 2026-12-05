@@ -80,3 +80,40 @@ def load_run(store: Path, run_id: str) -> tuple[dict[str, str], dict[str, float]
     run = mlflow.get_run(run_id)
     model = mlflow_sklearn.load_model(run.data.tags["model_uri"])
     return dict(run.data.params), dict(run.data.metrics), model
+
+
+def load_serving_model(
+    store: Path, run_id: str, expected: dict[str, str],
+) -> tuple[Any, str, str]:
+    """Use a trusted, locally stored model whose run matches the inference inputs."""
+    from urllib.parse import unquote, urlparse
+
+    from submission_analyzer.core.errors import ConfigError
+
+    if not (store / "mlflow.db").is_file():
+        raise ConfigError("local MLflow store does not exist")
+    mlflow = _mlflow(store)
+    import mlflow.sklearn as mlflow_sklearn
+
+    run = mlflow.get_run(run_id)
+    if run.info.status != "FINISHED" or any(run.data.params.get(k) != v for k, v in expected.items()):
+        raise ConfigError("MLflow run does not match the configured corpus or model features")
+    if run.data.tags.get("feature_schema_version") != expected["feature_schema_version"]:
+        raise ConfigError("MLflow model feature schema does not match")
+    model_uri = run.data.tags.get("model_uri", "")
+    if not model_uri.startswith("models:/m-"):
+        raise ConfigError("expected a local logged model from the lab 2 experiment")
+    model = mlflow.get_logged_model(model_uri.removeprefix("models:/"))
+    if model.source_run_id != run.info.run_id:
+        raise ConfigError("MLflow model belongs to a different run")
+    uri = urlparse(model.artifact_location)
+    model_path = Path(unquote(uri.path)) if uri.scheme == "file" else Path(model.artifact_location)
+    if (
+        uri.scheme not in ("", "file") or uri.netloc or not model_path.is_absolute()
+        or not model_path.resolve().is_relative_to(store.resolve()) or not model_path.is_dir()
+    ):
+        raise ConfigError("MLflow model artifacts must reside in the local store")
+    return (
+        mlflow_sklearn.load_model(str(model_path)), model.model_id,
+        f"http://127.0.0.1:5000/#/experiments/{run.info.experiment_id}/runs/{run.info.run_id}",
+    )

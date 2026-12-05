@@ -80,11 +80,37 @@ class AnalysisReport:
     evidence: tuple[Evidence, ...] = ()
     processing_error: str | None = None
 
+    review_required: bool | None = None
+    feature_schema_version: str | None = None
+    index_version: str | None = None
+    model_version: str | None = None
+    mlflow_run_url: str | None = None
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> AnalysisReport:
+        def evidence(items: list[dict[str, Any]]) -> tuple[Evidence, ...]:
+            return tuple(
+                Evidence(EvidenceSource(item["source"]), item["start_line"], item["end_line"], item["note"])
+                for item in items
+            )
+
+        feedback = tuple(
+            RubricFeedback(
+                item["criterion_id"], CriterionStatus(item["status"]) if item["status"] else None,
+                item["explanation"], evidence(item["evidence"]),
+            )
+            for item in payload["rubric_feedback"]
+        )
+        return cls(**(payload | {
+            "status": ReportStatus(payload["status"]), "evidence": evidence(payload["evidence"]),
+            "rubric_feedback": feedback,
+        }))
+
     def all_evidence(self) -> tuple[Evidence, ...]:
         return self.evidence + tuple(e for fb in self.rubric_feedback for e in fb.evidence)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "submission_id": self.submission_id,
             "content_hash": self.content_hash,
             "analyzer_id": self.analyzer_id,
@@ -97,6 +123,13 @@ class AnalysisReport:
             "evidence": [e.to_dict() for e in self.evidence],
             "processing_error": self.processing_error,
         }
+        if self.index_version is not None:
+            payload.update(
+                review_required=self.review_required, feature_schema_version=self.feature_schema_version,
+                index_version=self.index_version, model_version=self.model_version,
+                mlflow_run_url=self.mlflow_run_url,
+            )
+        return payload
 
 
 def invalid_evidence(report: AnalysisReport, submission: Submission) -> list[str]:

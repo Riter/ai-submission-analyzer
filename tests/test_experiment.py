@@ -159,3 +159,44 @@ def test_logged_model_reproduces_predictions(logged, result, corpus):
     rows = by_split(build_pair_rows(corpus.index, corpus.pairs, methods), SplitName.EVAL)
     vectors = [vectorize(r.features) for r in rows]
     assert (model.predict_proba(vectors) == result.classifier.estimator.predict_proba(vectors)).all()
+
+
+def test_http_serves_logged_model(logged, tmp_path, make_record):
+    import json
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    from submission_analyzer.analyzers.pair_review import MODEL_ID
+    from submission_analyzer.api import APISettings, create_app
+
+    store, run = logged
+    student = make_record()
+    candidate = student | {"submission_id": "comparison", "student_id": "peer"}
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({
+        "student-token": {"role": "student", "id": student["student_id"]},
+        "peer-token": {"role": "student", "id": candidate["student_id"]},
+    }))
+    app = create_app(APISettings(
+        tmp_path / "api.sqlite3", auth_file, corpus=LAB2_DIR, processing=Path("configs/default.toml"),
+        mlflow_store=store, run_id=run.run_id,
+    ))
+    headers = {"Authorization": "Bearer student-token", "Idempotency-Key": "model-request"}
+    with TestClient(app) as client:
+        assert client.post("/submissions", json=student, headers=headers).status_code == 201
+        assert client.post("/submissions", json=candidate, headers={
+            "Authorization": "Bearer peer-token",
+        }).status_code == 201
+        response = client.post(
+            f"/submissions/{student['submission_id']}/analysis", json={"analyzer_id": MODEL_ID}, headers=headers,
+        )
+        assert response.status_code == 202
+        job = client.portal.call(app.state.executor.wait, response.json()["job_id"])
+        assert job.status == "succeeded", job.error_code
+        [report] = client.get(f"/submissions/{student['submission_id']}/reports", headers=headers).json()
+        assert report["model_version"].startswith("m-")
+        assert report["mlflow_run_url"].endswith(f"/runs/{run.run_id}")
+        assert report["config_hash"] == job.config_hash
+        assert isinstance(report["review_required"], bool)
+        assert "comparison" not in json.dumps(report)

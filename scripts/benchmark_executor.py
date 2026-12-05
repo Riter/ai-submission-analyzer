@@ -8,7 +8,9 @@ import json
 import platform
 import random
 from datetime import UTC, datetime
+from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
 
 from submission_analyzer.analysis.executor import AnalysisExecutor, ExecutionSettings, JobStatus
@@ -19,6 +21,7 @@ from submission_analyzer.core.config import ProcessingConfig
 from submission_analyzer.core.models import Assignment, Submission
 from submission_analyzer.ingestion.validation import validate_record
 from submission_analyzer.storage.repository import InMemorySubmissionRepository
+from submission_analyzer.storage.sqlite import SQLiteStore
 
 JOB_COUNT = 20
 LINES_PER_SUBMISSION = 40
@@ -51,9 +54,10 @@ def make_corpus(seed: int) -> tuple[Assignment, tuple[Submission, ...]]:
 
 
 async def run_batch(
-    assignment: Assignment, submissions: tuple[Submission, ...], workload: str, limit: int
+    assignment: Assignment, submissions: tuple[Submission, ...], workload: str, limit: int, database: Path | None = None,
 ) -> tuple[float, int]:
-    repository = InMemorySubmissionRepository()
+    store = SQLiteStore(database) if database is not None else None
+    repository = store if store is not None else InMemorySubmissionRepository()
     for submission in submissions:
         repository.add(submission)
     registry = default_registry()
@@ -66,7 +70,7 @@ async def run_batch(
     service = AnalysisService(
         registry, ProcessingConfig(analyzers=(analyzer_id,)), {assignment.assignment_id: assignment}, repository
     )
-    executor = AnalysisExecutor(service, ExecutionSettings(concurrency_limit=limit))
+    executor = AnalysisExecutor(service, ExecutionSettings(concurrency_limit=limit), store=store)
     try:
         start = perf_counter()
         jobs = [executor.submit(submission, analyzer_id) for submission in submissions]
@@ -76,12 +80,18 @@ async def run_batch(
         await executor.shutdown()
 
 
-async def measure(seed: int, repeats: int) -> dict:
+async def measure(seed: int, repeats: int, database_dir: Path | None = None) -> dict:
     assignment, submissions = make_corpus(seed)
     measurements = []
     for workload in ("delayed_model", "local_similarity"):
         for limit in (1, 3):
-            runs = [await run_batch(assignment, submissions, workload, limit) for _ in range(repeats)]
+            runs = [
+                await run_batch(
+                    assignment, submissions, workload, limit,
+                    database_dir / f"{workload}-{limit}-{i}.sqlite3" if database_dir else None,
+                )
+                for i in range(repeats)
+            ]
             measurements.append({
                 "workload": workload,
                 "concurrency_limit": limit,
@@ -90,6 +100,7 @@ async def measure(seed: int, repeats: int) -> dict:
                 "errors_per_run": [errors for _, errors in runs],
             })
     return {
+        "storage": "sqlite" if database_dir else "memory",
         "python": platform.python_version(),
         "platform": platform.platform(),
         "seed": seed,
@@ -107,10 +118,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--sqlite", action="store_true", help="persist jobs and reports during the measurement")
     args = parser.parse_args()
     if args.repeats < 3:
         parser.error("--repeats must be at least 3")
-    print(json.dumps(asyncio.run(measure(args.seed, args.repeats)), indent=2))
+    with TemporaryDirectory() as temporary:
+        result = asyncio.run(measure(args.seed, args.repeats, Path(temporary) if args.sqlite else None))
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

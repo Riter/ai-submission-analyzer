@@ -10,7 +10,7 @@
 |----|------|-------|
 | 1 | Приём работ и расширяемые анализаторы | [docs/reports/lab-1.md](docs/reports/lab-1.md) |
 | 2 | Анализ сходства и оценка качества | [docs/reports/lab-2.md](docs/reports/lab-2.md) |
-| 3 | Конкурентная обработка, этап А | [docs/reports/lab-3.md](docs/reports/lab-3.md) |
+| 3 | Конкурентная обработка и состояние системы | [docs/reports/lab-3.md](docs/reports/lab-3.md) |
 
 ## Установка
 
@@ -50,6 +50,77 @@ pip install -e ".[dev]"
 python -m pytest -q tests/test_executor.py
 python scripts/benchmark_executor.py --seed 42 --repeats 3
 ```
+
+## Локальный HTTP-сервис (ЛР 3, этап Б)
+
+Установите зависимости через `python -m pip install -e ".[dev]"`. Создайте локальный
+файл токенов и синтетическую сдачу из учебного корпуса:
+
+```bash
+mkdir -p out
+python - <<'PYDEMO'
+import json
+import secrets
+from pathlib import Path
+
+with Path("datasets/lab2/submissions.jsonl").open() as source:
+    submission = json.loads(next(source))
+student, teacher = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+Path("out/submission.json").write_text(json.dumps(submission))
+Path("out/auth.json").write_text(json.dumps({
+    student: {"role": "student", "id": submission["student_id"]},
+    teacher: {"role": "teacher", "id": "demo-teacher", "assignment_ids": [submission["assignment_id"]]},
+}))
+PYDEMO
+python -m uvicorn submission_analyzer.api:create_app --factory --host 127.0.0.1
+```
+
+В другом терминале выполните запросы:
+
+```bash
+student_token=$(python -c 'import json; print(next(iter(json.load(open("out/auth.json")))))')
+submission_id=$(python -c 'import json; print(json.load(open("out/submission.json"))["submission_id"])')
+curl -fsS http://127.0.0.1:8000/submissions -H "Authorization: Bearer $student_token" \
+  -H 'Content-Type: application/json' --data-binary @out/submission.json
+curl -fsS "http://127.0.0.1:8000/submissions/$submission_id/analysis" \
+  -H "Authorization: Bearer $student_token" -H 'Idempotency-Key: demo-1' \
+  -H 'Content-Type: application/json' -d '{"analyzer_id":"threshold:jaccard"}'
+```
+
+Возьмите `job_id` из ответа и посмотрите `GET /jobs/{id}` с тем же заголовком авторизации.
+Когда задача получит статус `succeeded`, остановите Uvicorn и запустите его снова той же
+командой. Готовый отчёт доступен в прежней БД:
+
+```bash
+curl -fsS "http://127.0.0.1:8000/submissions/$submission_id/reports" \
+  -H "Authorization: Bearer $student_token"
+```
+
+При одной сдаче результат сравнения будет неопределённым. Для сравнения добавьте сдачу другого
+синтетического студента по тому же заданию с его собственным токеном. Активную задачу можно
+отменить через `POST /jobs/{id}/cancel`. Управляемая демонстрация отмены во время анализа —
+`python -m pytest -q tests/test_api.py -k cancel_full_queue`.
+
+Для режима `classifier:logistic_regression` зарегистрируйте эксперимент локально, задайте
+`SUBMISSION_MLFLOW_RUN` из поля `mlflow.run_id` результата и перезапустите Uvicorn:
+
+```bash
+submission-analyzer experiment --corpus datasets/lab2 --config configs/default.toml --mlflow mlruns --out out/experiment.json
+export SUBMISSION_MLFLOW_RUN=$(python -c 'import json; print(json.load(open("out/experiment.json"))["mlflow"]["run_id"])')
+```
+
+| Переменная | Значение по умолчанию |
+|---|---|
+| `SUBMISSION_DB` | `out/api.sqlite3` |
+| `SUBMISSION_AUTH` | `out/auth.json` |
+| `SUBMISSION_CORPUS` | `datasets/lab2` |
+| `SUBMISSION_CONFIG` | `configs/default.toml` |
+| `SUBMISSION_MLFLOW` | `mlruns` |
+| `SUBMISSION_MLFLOW_RUN` | По умолчанию используется baseline по запросу |
+
+Для просмотра MLflow run запустите `mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db`
+на порту 5000. Запускайте сервис с одним процессом Uvicorn. Токены из примера генерируются
+локально для учебной демонстрации, файлы в `out/` игнорируются Git.
 
 ## Данные
 
