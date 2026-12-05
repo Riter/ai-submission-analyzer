@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
 from collections.abc import AsyncIterator, Callable
@@ -20,6 +21,7 @@ from submission_analyzer.adapters.auth import LocalAuth, Principal
 from submission_analyzer.adapters.loaders import load_assignments
 from submission_analyzer.adapters.local_analysis import local_analysis
 from submission_analyzer.analysis.executor import AnalysisExecutor, AnalysisJob, ExecutionSettings, QueueFullError
+from submission_analyzer.analysis.reliability import RetryPolicy
 from submission_analyzer.analysis.service import AnalysisService
 from submission_analyzer.core.config import load_config
 from submission_analyzer.core.errors import ConflictError, ErrorDetail, SchemaError
@@ -37,6 +39,9 @@ class APISettings:
     mlflow_store: Path = Path("mlruns")
     run_id: str | None = None
     execution: ExecutionSettings = ExecutionSettings()
+    retry: RetryPolicy = RetryPolicy()
+    max_model_age_days: int = 90
+    max_model_input_bytes: int = 65536
 
     @classmethod
     def from_env(cls) -> APISettings:
@@ -47,6 +52,12 @@ class APISettings:
             processing=Path(os.environ.get("SUBMISSION_CONFIG", "configs/default.toml")),
             mlflow_store=Path(os.environ.get("SUBMISSION_MLFLOW", "mlruns")),
             run_id=os.environ.get("SUBMISSION_MLFLOW_RUN") or None,
+            retry=RetryPolicy(
+                int(os.environ.get("SUBMISSION_MAX_ATTEMPTS", "3")),
+                float(os.environ.get("SUBMISSION_BACKOFF_SECONDS", "0.25")),
+            ),
+            max_model_age_days=int(os.environ.get("SUBMISSION_MODEL_MAX_AGE_DAYS", "90")),
+            max_model_input_bytes=int(os.environ.get("SUBMISSION_MODEL_MAX_INPUT_BYTES", "65536")),
         )
 
 
@@ -80,18 +91,28 @@ def create_app(
             service = await asyncio.to_thread(
                 local_analysis, store, load_config(settings.processing), settings.corpus,
                 settings.mlflow_store, settings.run_id,
+                max_age_days=settings.max_model_age_days, max_input_bytes=settings.max_model_input_bytes,
             )
         else:
             service = analysis_factory(store)
-        executor = AnalysisExecutor(service, settings.execution, store=store)
-        app.state.auth = auth
-        app.state.store = store
-        app.state.executor = executor
-        app.state.assignments = {item.assignment_id for item in assignments}
+        logger = logging.getLogger("submission_analyzer.jobs")
+        previous_level = logger.level
+        handler = logging.StreamHandler()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
         try:
-            yield
+            executor = AnalysisExecutor(service, settings.execution, store=store, retry_policy=settings.retry)
+            app.state.auth = auth
+            app.state.store = store
+            app.state.executor = executor
+            app.state.assignments = {item.assignment_id for item in assignments}
+            try:
+                yield
+            finally:
+                await executor.shutdown()
         finally:
-            await executor.shutdown()
+            logger.removeHandler(handler)
+            logger.setLevel(previous_level)
 
     app = FastAPI(title="Submission Analyzer", lifespan=lifespan)
 

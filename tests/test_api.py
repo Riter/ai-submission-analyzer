@@ -85,13 +85,18 @@ def test_http_baseline_permissions_and_restart(settings, make_record):
         assert client.get(report_path, headers=headers("teacher-token")).json() == [report]
 
         failed = start(client, submission_id, "missing-model", MODEL_ID).json()
-        assert client.portal.call(app.state.executor.wait, failed["job_id"]).error_code == "model_unavailable"
+        resolved = client.portal.call(app.state.executor.wait, failed["job_id"])
+        assert resolved.status is JobStatus.SUCCEEDED
+        assert resolved.execution_attempt_no == 4
+        degraded = client.portal.call(app.state.executor.report, failed["job_id"])
+        assert degraded.analyzer_id == BASELINE_ID
+        assert degraded.processing_error == "model_unavailable"
         assert start(client, submission_id, "missing-model", MODEL_ID).json()["job_id"] == failed["job_id"]
         assert start(client, submission_id, "retry", MODEL_ID).json()["attempt_no"] == 2
 
     with TestClient(create_app(settings)) as client:
         assert client.get(f"/jobs/{job_id}", headers=headers()).json()["status"] == "succeeded"
-        assert client.get(report_path, headers=headers()).json() == [report]
+        assert report in client.get(report_path, headers=headers()).json()
 
 
 def test_http_cancel_full_queue_and_reuse_rejected_key(settings, assignment, make_record):
@@ -205,3 +210,18 @@ def test_sqlite_recovery_preserves_history(settings, assignment, make_record):
             await executor.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_oversized_model_input_goes_directly_to_review(settings, make_record):
+    app = create_app(replace(settings, max_model_input_bytes=16))
+    record = make_record(text="ё" * 20)
+    with TestClient(app) as client:
+        assert client.post("/submissions", json=record, headers=headers()).status_code == 201
+        submission_id = record["submission_id"]
+        job = start(client, submission_id, "oversized", MODEL_ID).json()
+        finished = client.portal.call(app.state.executor.wait, job["job_id"])
+        assert finished.execution_attempt_no == 1
+        [report] = client.get(f"/submissions/{submission_id}/reports", headers=headers()).json()
+        assert report["analyzer_id"] == "manual_review"
+        assert report["review_required"] is True
+        assert report["processing_error"] == "input_too_long"

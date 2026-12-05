@@ -11,6 +11,7 @@
 | 1 | Приём работ и расширяемые анализаторы | [docs/reports/lab-1.md](docs/reports/lab-1.md) |
 | 2 | Анализ сходства и оценка качества | [docs/reports/lab-2.md](docs/reports/lab-2.md) |
 | 3 | Конкурентная обработка и состояние системы | [docs/reports/lab-3.md](docs/reports/lab-3.md) |
+| 4 | Отказы и восстановление, этап А | [docs/reports/lab-4.md](docs/reports/lab-4.md) |
 
 ## Установка
 
@@ -121,6 +122,30 @@ export SUBMISSION_MLFLOW_RUN=$(python -c 'import json; print(json.load(open("out
 Для просмотра MLflow run запустите `mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db`
 на порту 5000. Запускайте сервис с одним процессом Uvicorn. Токены из примера генерируются
 локально для учебной демонстрации, файлы в `out/` игнорируются Git.
+
+## Отказы и диагностика (ЛР 4, этап А)
+
+Временный сбой повторяется внутри исходной задачи, по умолчанию допускаются три выполнения.
+После исчерпания попыток модели сервис использует локальный baseline или публикует отметку
+`manual_review`. Причина видна в `processing_error`, фактический анализатор — в `analyzer_id`.
+Ожидающую повтора задачу можно отменить. Состояние ожидания отображается как `pending`
+с заполненным `available_at`.
+
+| Переменная | По умолчанию |
+|---|---:|
+| `SUBMISSION_MAX_ATTEMPTS` | 3 |
+| `SUBMISSION_BACKOFF_SECONDS` | 0,25 с |
+| `SUBMISSION_MODEL_MAX_AGE_DAYS` | 90 дней |
+| `SUBMISSION_MODEL_MAX_INPUT_BYTES` | 65 536 байт |
+
+Структурированные события выполнения выводятся в stderr. Для сводки и демонстрации
+двух окон сбоя используйте:
+
+```bash
+submission-analyzer diagnostics --db out/api.sqlite3
+python -m pytest -q tests/test_reliability.py -k process_crash
+python scripts/benchmark_reliability.py
+```
 
 ## Данные
 

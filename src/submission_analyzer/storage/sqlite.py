@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 
 from submission_analyzer.analysis.executor import AnalysisJob, JobStatus, QueueFullError
 from submission_analyzer.core.errors import ConflictError, ErrorDetail
@@ -47,7 +48,7 @@ def _submission(payload: str) -> Submission:
 
 def _job(row: sqlite3.Row) -> AnalysisJob:
     values = {name: row[name] for name in AnalysisJob.__dataclass_fields__}
-    for field in ("created_at", "started_at", "finished_at"):
+    for field in ("created_at", "started_at", "finished_at", "available_at"):
         if values[field] is not None:
             values[field] = datetime.fromisoformat(values[field])
     values["status"] = JobStatus(values["status"])
@@ -61,6 +62,34 @@ class SQLiteStore:
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        with self._db(write=True) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                return
+            if version != 0:
+                raise ValueError("unsupported SQLite schema version")
+            db.execute("ALTER TABLE jobs ADD COLUMN execution_attempt_no INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE jobs ADD COLUMN available_at TEXT")
+            db.execute("ALTER TABLE jobs ADD COLUMN fallback_reason TEXT")
+            db.execute("ALTER TABLE jobs ADD COLUMN correlation_id TEXT NOT NULL DEFAULT ''")
+            db.execute("UPDATE jobs SET correlation_id=job_id")
+            db.execute("""
+                CREATE TABLE executions (
+                    job_id TEXT NOT NULL REFERENCES jobs, execution_no INTEGER NOT NULL,
+                    analyzer_id TEXT NOT NULL, analyzer_version TEXT NOT NULL,
+                    status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, error_code TEXT,
+                    PRIMARY KEY (job_id, execution_no)
+                )
+            """)
+            # Lab 3 recorded only the current execution. Preserve what is known for legacy running jobs.
+            db.execute("""INSERT INTO executions
+                SELECT job_id, 1, analyzer_id, 'unknown', 'running', coalesce(started_at, created_at), NULL, NULL
+                FROM jobs WHERE status='running'""")
+            db.execute("UPDATE jobs SET execution_attempt_no=1 WHERE status='running'")
+            db.execute("PRAGMA user_version=1")
 
     @contextmanager
     def _db(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -122,7 +151,8 @@ class SQLiteStore:
         return tuple(_submission(row[0]) for row in rows)
 
     def admit(
-        self, job: AnalysisJob, queue_limit: int, principal: str | None, request_key: str | None,
+        self, job: AnalysisJob, queue_limit: int, principal: str | None, request_key: str | None, *,
+        compatible_hash: str | None = None,
     ) -> AnalysisJob:
         identity = (job.submission_id, job.analyzer_id, job.config_hash)
         with self._db(write=True) as db:
@@ -130,9 +160,8 @@ class SQLiteStore:
                                   (principal, request_key)).fetchone()
             if existing:
                 old = _job(existing)
-                if (old.submission_hash, old.analyzer_id, old.config_hash) != (
-                    job.submission_hash, job.analyzer_id, job.config_hash,
-                ):
+                if ((old.submission_hash, old.analyzer_id) != (job.submission_hash, job.analyzer_id)
+                    or old.config_hash not in (job.config_hash, compatible_hash)):
                     raise ConflictError([ErrorDetail(
                         "idempotency_conflict", "Idempotency-Key", "key was used with a different analysis request",
                     )])
@@ -146,10 +175,10 @@ class SQLiteStore:
             ).fetchone()[0]
             db.execute(
                 """INSERT INTO jobs(job_id, submission_id, submission_hash, analyzer_id, config_hash,
-                                    attempt_no, status, created_at, principal, request_key)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    attempt_no, status, created_at, principal, request_key, correlation_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job.job_id, job.submission_id, job.submission_hash, job.analyzer_id, job.config_hash,
-                 attempt, job.status, job.created_at.isoformat(), principal, request_key),
+                 attempt, job.status, job.created_at.isoformat(), principal, request_key, job.correlation_id),
             )
         return replace(job, attempt_no=attempt)
 
@@ -160,30 +189,68 @@ class SQLiteStore:
             raise KeyError(job_id)
         return _job(row)
 
-    def next_pending(self) -> AnalysisJob | None:
+    def pending(self) -> list[AnalysisJob]:
         with self._db() as db:
-            row = db.execute("SELECT * FROM jobs WHERE status='pending' ORDER BY rowid LIMIT 1").fetchone()
-        return _job(row) if row else None
+            rows = db.execute("SELECT * FROM jobs WHERE status='pending' ORDER BY rowid").fetchall()
+        return [_job(row) for row in rows]
 
-    def transition(self, before: AnalysisJob, after: AnalysisJob, report: AnalysisReport | None = None) -> None:
+    def running(self) -> list[AnalysisJob]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM jobs WHERE status='running' ORDER BY rowid").fetchall()
+        return [_job(row) for row in rows]
+
+    def transition(
+        self, before: AnalysisJob, after: AnalysisJob, report: AnalysisReport | None = None, *,
+        analyzer_id: str | None = None, analyzer_version: str = "unknown",
+        execution_finished_at: datetime | None = None, execution_status: JobStatus | None = None,
+        execution_error: str | None = None,
+    ) -> AnalysisJob:
         if (after.status is JobStatus.SUCCEEDED) != (report is not None):
             raise ValueError("a successful job requires a report")
         with self._db(write=True) as db:
+            current = _job(db.execute("SELECT * FROM jobs WHERE job_id=?", (after.job_id,)).fetchone())
+            if (report is not None and current.status is JobStatus.SUCCEEDED
+                    and current.execution_attempt_no == after.execution_attempt_no):
+                return current
+            if (current.status, current.execution_attempt_no) != (before.status, before.execution_attempt_no):
+                raise RuntimeError("job changed during transition")
             if report is not None:
                 db.execute("INSERT INTO reports VALUES (?, ?)", (after.job_id, json.dumps(report.to_dict())))
-            update = db.execute(
-                """UPDATE jobs SET status=?, started_at=?, finished_at=?, error_code=? WHERE job_id=? AND status=?""",
+            db.execute(
+                """UPDATE jobs SET status=?, started_at=?, finished_at=?, error_code=?, execution_attempt_no=?,
+                   available_at=?, fallback_reason=? WHERE job_id=?""",
                 (after.status, after.started_at.isoformat() if after.started_at else None,
                  after.finished_at.isoformat() if after.finished_at else None, after.error_code,
-                 after.job_id, before.status),
+                 after.execution_attempt_no, after.available_at.isoformat() if after.available_at else None,
+                 after.fallback_reason, after.job_id),
             )
-            if update.rowcount != 1:
-                raise RuntimeError("job changed during transition")
+            if after.status is JobStatus.RUNNING:
+                assert after.started_at is not None
+                db.execute("INSERT INTO executions VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+                           (after.job_id, after.execution_attempt_no, analyzer_id or after.analyzer_id,
+                            analyzer_version, "running", after.started_at.isoformat()))
+            elif before.status is JobStatus.RUNNING:
+                ended = execution_finished_at or after.finished_at
+                assert ended is not None
+                db.execute("""UPDATE executions SET status=?, finished_at=?, error_code=?
+                              WHERE job_id=? AND execution_no=? AND status='running'""",
+                           (execution_status or after.status, ended.isoformat(), execution_error or after.error_code,
+                            after.job_id, before.execution_attempt_no))
+        return after
 
-    def recover(self) -> None:
-        with self._db(write=True) as db:
-            db.execute("""UPDATE jobs SET status='failed', error_code='interrupted', finished_at=?
-                          WHERE status='running'""", (datetime.now(UTC).isoformat(),))
+    def diagnostics(self) -> dict:
+        with self._db() as db:
+            statuses = dict(db.execute("SELECT status, count(*) FROM jobs GROUP BY status"))
+            durations = [
+                (datetime.fromisoformat(row[1]) - datetime.fromisoformat(row[0])).total_seconds() * 1000
+                for row in db.execute("SELECT created_at, finished_at FROM jobs WHERE finished_at IS NOT NULL")
+            ]
+            retries = db.execute(
+                """SELECT count(*) FROM executions JOIN jobs USING(job_id)
+                   WHERE execution_no > 1 AND executions.analyzer_id=jobs.analyzer_id"""
+            ).fetchone()[0]
+        return {"statuses": statuses, "median_duration_ms": round(median(durations), 3) if durations else None,
+                "retries": retries}
 
     def report(self, job_id: str) -> AnalysisReport | None:
         with self._db() as db:

@@ -123,7 +123,7 @@ class AnalysisReport:
             "evidence": [e.to_dict() for e in self.evidence],
             "processing_error": self.processing_error,
         }
-        if self.index_version is not None:
+        if self.index_version is not None or self.review_required is not None:
             payload.update(
                 review_required=self.review_required, feature_schema_version=self.feature_schema_version,
                 index_version=self.index_version, model_version=self.model_version,

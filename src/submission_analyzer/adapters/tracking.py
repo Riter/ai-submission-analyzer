@@ -12,6 +12,7 @@ import os
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -83,37 +84,46 @@ def load_run(store: Path, run_id: str) -> tuple[dict[str, str], dict[str, float]
 
 
 def load_serving_model(
-    store: Path, run_id: str, expected: dict[str, str],
-) -> tuple[Any, str, str]:
+    store: Path, run_id: str, expected: dict[str, str], *,
+    now: datetime | None = None, max_age_days: int = 90,
+) -> tuple[Any, str, str, datetime]:
     """Use a trusted, locally stored model whose run matches the inference inputs."""
     from urllib.parse import unquote, urlparse
 
-    from submission_analyzer.core.errors import ConfigError
+    from submission_analyzer.core.errors import ModelCompatibilityError, ModelUnavailableError
 
     if not (store / "mlflow.db").is_file():
-        raise ConfigError("local MLflow store does not exist")
+        raise ModelUnavailableError("local store unavailable")
     mlflow = _mlflow(store)
     import mlflow.sklearn as mlflow_sklearn
 
     run = mlflow.get_run(run_id)
-    if run.info.status != "FINISHED" or any(run.data.params.get(k) != v for k, v in expected.items()):
-        raise ConfigError("MLflow run does not match the configured corpus or model features")
-    if run.data.tags.get("feature_schema_version") != expected["feature_schema_version"]:
-        raise ConfigError("MLflow model feature schema does not match")
+    schema = expected["feature_schema_version"]
+    if run.data.tags.get("feature_schema_version") != schema or run.data.params.get("feature_schema_version") != schema:
+        raise ModelCompatibilityError("feature_schema_mismatch")
+    expires_at = datetime.fromtimestamp(run.info.start_time / 1000, UTC) + timedelta(days=max_age_days)
+    if (
+        run.info.status != "FINISHED" or any(run.data.params.get(k) != v for k, v in expected.items())
+        or (now or datetime.now(UTC)) > expires_at
+    ):
+        raise ModelCompatibilityError("stale_artifact")
     model_uri = run.data.tags.get("model_uri", "")
     if not model_uri.startswith("models:/m-"):
-        raise ConfigError("expected a local logged model from the lab 2 experiment")
+        raise ModelCompatibilityError("stale_artifact")
     model = mlflow.get_logged_model(model_uri.removeprefix("models:/"))
     if model.source_run_id != run.info.run_id:
-        raise ConfigError("MLflow model belongs to a different run")
+        raise ModelCompatibilityError("stale_artifact")
     uri = urlparse(model.artifact_location)
     model_path = Path(unquote(uri.path)) if uri.scheme == "file" else Path(model.artifact_location)
     if (
         uri.scheme not in ("", "file") or uri.netloc or not model_path.is_absolute()
-        or not model_path.resolve().is_relative_to(store.resolve()) or not model_path.is_dir()
+        or not model_path.resolve().is_relative_to(store.resolve())
     ):
-        raise ConfigError("MLflow model artifacts must reside in the local store")
+        raise ModelCompatibilityError("stale_artifact")
+    if not model_path.is_dir():
+        raise ModelUnavailableError("local model artifact unavailable")
     return (
         mlflow_sklearn.load_model(str(model_path)), model.model_id,
         f"http://127.0.0.1:5000/#/experiments/{run.info.experiment_id}/runs/{run.info.run_id}",
+        expires_at,
     )

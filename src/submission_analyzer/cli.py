@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -88,6 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_experiment.add_argument("--config", type=Path, help="processing config (TOML)")
     p_experiment.add_argument("--mlflow", type=Path, help="log the run to a local MLflow store in this directory")
     p_experiment.add_argument("--out", type=Path, help="also write the experiment report (JSON) to this path")
+    diagnostics = sub.add_parser("diagnostics", help="summarize persisted analysis jobs")
+    diagnostics.add_argument("--db", type=Path, required=True)
     return parser
 
 
@@ -96,6 +99,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "assignments_required", False) and args.assignments is None:
         parser.error(f"{args.command} requires --assignments")
+    if args.command == "diagnostics":
+        from submission_analyzer.storage.sqlite import SQLiteStore
+
+        try:
+            if not args.db.is_file():
+                raise ValueError("database does not exist")
+            print(json.dumps(SQLiteStore(args.db).diagnostics(), ensure_ascii=False, indent=2))
+        except (OSError, ValueError, sqlite3.Error):
+            print("error: cannot read analysis database", file=sys.stderr)
+            return EXIT_USAGE
+        return EXIT_OK
     if args.command == "experiment":
         return _experiment(args)
     try:

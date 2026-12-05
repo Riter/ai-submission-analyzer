@@ -200,3 +200,19 @@ def test_http_serves_logged_model(logged, tmp_path, make_record):
         assert report["config_hash"] == job.config_hash
         assert isinstance(report["review_required"], bool)
         assert "comparison" not in json.dumps(report)
+
+
+def test_serving_rejects_stale_artifact_and_schema(logged, result):
+    from datetime import UTC, datetime, timedelta
+
+    from submission_analyzer.adapters.tracking import load_serving_model
+    from submission_analyzer.core.errors import ModelCompatibilityError
+
+    store, run = logged
+    expected = {key: str(value) for key, value in result.params.items()}
+    with pytest.raises(ModelCompatibilityError) as stale:
+        load_serving_model(store, run.run_id, expected, now=datetime.now(UTC) + timedelta(days=91))
+    assert stale.value.code == "stale_artifact"
+    with pytest.raises(ModelCompatibilityError) as mismatched:
+        load_serving_model(store, run.run_id, expected | {"feature_schema_version": "pair-0"})
+    assert mismatched.value.code == "feature_schema_mismatch"

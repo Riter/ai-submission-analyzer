@@ -74,3 +74,15 @@ class ModelUnavailableError(ConnectionError):
 
 class ModelOutputError(ValueError):
     """The model returned an invalid response."""
+
+
+class ModelCompatibilityError(Exception):
+    """Expected serving-model validation failure with a public diagnostic code."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+class InvalidEvidenceError(ValueError):
+    """The report refers to content outside the original submission."""
