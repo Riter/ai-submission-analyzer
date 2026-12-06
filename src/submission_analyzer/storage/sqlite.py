@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import median
 
 from submission_analyzer.analysis.executor import AnalysisJob, JobStatus, QueueFullError
+from submission_analyzer.core.decisions import DecisionOutcome, TeacherDecision
 from submission_analyzer.core.errors import ConflictError, ErrorDetail
 from submission_analyzer.core.models import AIDeclaration, Submission
 from submission_analyzer.core.reports import AnalysisReport
@@ -67,29 +68,41 @@ class SQLiteStore:
     def _migrate(self) -> None:
         with self._db(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 1:
-                return
-            if version != 0:
+            if version not in (0, 1, 2):
                 raise ValueError("unsupported SQLite schema version")
-            db.execute("ALTER TABLE jobs ADD COLUMN execution_attempt_no INTEGER NOT NULL DEFAULT 0")
-            db.execute("ALTER TABLE jobs ADD COLUMN available_at TEXT")
-            db.execute("ALTER TABLE jobs ADD COLUMN fallback_reason TEXT")
-            db.execute("ALTER TABLE jobs ADD COLUMN correlation_id TEXT NOT NULL DEFAULT ''")
-            db.execute("UPDATE jobs SET correlation_id=job_id")
-            db.execute("""
-                CREATE TABLE executions (
-                    job_id TEXT NOT NULL REFERENCES jobs, execution_no INTEGER NOT NULL,
-                    analyzer_id TEXT NOT NULL, analyzer_version TEXT NOT NULL,
-                    status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, error_code TEXT,
-                    PRIMARY KEY (job_id, execution_no)
-                )
-            """)
-            # Lab 3 recorded only the current execution. Preserve what is known for legacy running jobs.
-            db.execute("""INSERT INTO executions
-                SELECT job_id, 1, analyzer_id, 'unknown', 'running', coalesce(started_at, created_at), NULL, NULL
-                FROM jobs WHERE status='running'""")
-            db.execute("UPDATE jobs SET execution_attempt_no=1 WHERE status='running'")
-            db.execute("PRAGMA user_version=1")
+            if version == 0:
+                db.execute("ALTER TABLE jobs ADD COLUMN execution_attempt_no INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE jobs ADD COLUMN available_at TEXT")
+                db.execute("ALTER TABLE jobs ADD COLUMN fallback_reason TEXT")
+                db.execute("ALTER TABLE jobs ADD COLUMN correlation_id TEXT NOT NULL DEFAULT ''")
+                db.execute("UPDATE jobs SET correlation_id=job_id")
+                db.execute("""
+                    CREATE TABLE executions (
+                        job_id TEXT NOT NULL REFERENCES jobs, execution_no INTEGER NOT NULL,
+                        analyzer_id TEXT NOT NULL, analyzer_version TEXT NOT NULL,
+                        status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, error_code TEXT,
+                        PRIMARY KEY (job_id, execution_no)
+                    )
+                """)
+                # Lab 3 recorded only the current execution. Preserve what is known for legacy running jobs.
+                db.execute("""INSERT INTO executions
+                    SELECT job_id, 1, analyzer_id, 'unknown', 'running', coalesce(started_at, created_at), NULL, NULL
+                    FROM jobs WHERE status='running'""")
+                db.execute("UPDATE jobs SET execution_attempt_no=1 WHERE status='running'")
+
+            if version < 2:
+                db.execute("""
+                    CREATE TABLE teacher_decisions (
+                        decision_id TEXT PRIMARY KEY,
+                        report_id TEXT NOT NULL REFERENCES reports(job_id),
+                        teacher_id TEXT NOT NULL,
+                        outcome TEXT NOT NULL CHECK(outcome IN ('no_issue', 'needs_clarification', 'policy_violation')),
+                        rationale TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                """)
+                db.execute("CREATE INDEX decisions_by_report ON teacher_decisions(report_id)")
+                db.execute("PRAGMA user_version=2")
 
     @contextmanager
     def _db(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -264,3 +277,33 @@ class SQLiteStore:
                    WHERE jobs.submission_id=? ORDER BY jobs.rowid""", (submission_id,),
             ).fetchall()
         return [(row[0], AnalysisReport.from_dict(json.loads(row[1]))) for row in rows]
+
+
+    def report_submission_id(self, report_id: str) -> str | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT jobs.submission_id FROM reports JOIN jobs USING(job_id) WHERE reports.job_id=?",
+                (report_id,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def add_decision(self, decision: TeacherDecision) -> None:
+        with self._db(write=True) as db:
+            db.execute("INSERT INTO teacher_decisions VALUES (?, ?, ?, ?, ?, ?)", (
+                decision.decision_id, decision.report_id, decision.teacher_id, decision.outcome,
+                decision.rationale, decision.created_at.isoformat(),
+            ))
+
+    def decisions(self, report_id: str, *, latest: bool = False) -> list[TeacherDecision]:
+        order = "DESC LIMIT 1" if latest else "ASC"
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT * FROM teacher_decisions WHERE report_id=? ORDER BY rowid {order}", (report_id,),
+            ).fetchall()
+        return [
+            TeacherDecision(
+                row["decision_id"], row["report_id"], row["teacher_id"], DecisionOutcome(row["outcome"]),
+                row["rationale"], datetime.fromisoformat(row["created_at"]),
+            )
+            for row in rows
+        ]

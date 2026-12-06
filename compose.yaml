@@ -1,0 +1,51 @@
+services:
+  api:
+    image: submission-analyzer:1.0
+    build: .
+    environment:
+      SUBMISSION_DB: /data/api.sqlite3
+      SUBMISSION_AUTH: /run/secrets/auth.json
+      SUBMISSION_MLFLOW: /mlflow/release-1.0
+      SUBMISSION_MLFLOW_RUN: ${SUBMISSION_MLFLOW_RUN:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - sqlite:/data
+      - mlflow:/mlflow
+      - type: bind
+        source: ${SUBMISSION_AUTH_FILE:-./out/auth.json}
+        target: /run/secrets/auth.json
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [local]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/openapi.json', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  mlflow:
+    image: submission-analyzer:1.0
+    profiles: [ml]
+    command:
+      - mlflow
+      - server
+      - --backend-store-uri
+      - sqlite:////mlflow/release-1.0/mlflow.db
+      - --default-artifact-root
+      - file:///mlflow/release-1.0/artifacts
+      - --no-serve-artifacts
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "5000"
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - mlflow:/mlflow
+    networks: [local]
+networks:
+  local: {}
+volumes:
+  sqlite:
+  mlflow:

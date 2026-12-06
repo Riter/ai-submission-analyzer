@@ -80,6 +80,7 @@ def test_http_baseline_permissions_and_restart(settings, make_record):
             assert start(client, submission_id, "denied", token=token).status_code == 404
         report = client.get(report_path, headers=headers()).json()[0]
         assert report["job_id"] == job_id
+        assert client.get(f"/reports/{job_id}/decisions", headers=headers("teacher-token")).json() == []
         assert report["feature_schema_version"] == "pair-1"
         assert report["index_version"].startswith("sha256:")
         assert client.get(report_path, headers=headers("teacher-token")).json() == [report]
@@ -225,3 +226,66 @@ def test_oversized_model_input_goes_directly_to_review(settings, make_record):
         assert report["analyzer_id"] == "manual_review"
         assert report["review_required"] is True
         assert report["processing_error"] == "input_too_long"
+
+
+def test_teacher_decisions_and_student_feedback_survive_restart(settings, make_record):
+    record = make_record()
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.post("/submissions", json=record, headers=headers()).status_code == 201
+        # An unavailable model retries and produces a manual review report without a teacher decision.
+        job_id = start(client, record["submission_id"], "review", MODEL_ID).json()["job_id"]
+        job = client.portal.call(app.state.executor.wait, job_id)
+        assert job.execution_attempt_no == 4
+        [report] = client.get(f"/submissions/{record['submission_id']}/reports", headers=headers()).json()
+        assert report["report_id"] == job_id
+        path = f"/reports/{job_id}/decisions"
+        teacher = headers("teacher-token")
+        choice = {"outcome": "needs_clarification", "rationale": "Please explain your approach."}
+        assert client.get(path, headers=teacher).json() == []
+        assert client.post(path, json=choice, headers=headers()).status_code == 403
+        for token in ("other-token", "wrong-teacher-token"):
+            assert client.get(path, headers=headers(token)).status_code == 404
+            assert client.post(path, json=choice, headers=headers(token)).status_code == 404
+        assert client.post(path, json=choice | {"teacher_id": "forged"}, headers=teacher).status_code == 422
+        assert client.post(path, json={"outcome": "policy_violation", "rationale": " "}, headers=teacher).status_code == 422
+        assert client.post(path, json={"outcome": "automatic"}, headers=teacher).status_code == 422
+        first = client.post(path, json=choice | {"outcome": "policy_violation"}, headers=teacher)
+        assert first.status_code == 201
+        last = client.post(path, json={"outcome": "no_issue", "rationale": "Clarification accepted."}, headers=teacher)
+        assert last.status_code == 201
+
+    with TestClient(create_app(settings)) as client:
+        history = client.get(path, headers=teacher).json()
+        assert history == [first.json(), last.json()]
+        assert all(row["teacher_id"] == "teacher" for row in history)
+        assert client.get(path, headers=headers()).json() == [{
+            key: last.json()[key] for key in ("outcome", "rationale", "created_at")
+        }]
+
+
+def test_migrate_v1_teacher_decisions_without_losing_jobs(settings, assignment, make_record):
+    store = SQLiteStore(settings.database)
+    submission = validate_record(make_record())
+    store.add(submission)
+    analysis = AnalysisService(default_registry(), ProcessingConfig(analyzers=("length",)),
+                               {assignment.assignment_id: assignment}, store)
+
+    async def complete():
+        executor = AnalysisExecutor(analysis, store=store)
+        try:
+            job = executor.submit(submission, "length")
+            await executor.wait(job.job_id)
+            return job.job_id
+        finally:
+            await executor.shutdown()
+
+    job_id = asyncio.run(complete())
+    with sqlite3.connect(settings.database) as db:
+        db.execute("DROP TABLE teacher_decisions")
+        db.execute("PRAGMA user_version=1")
+    migrated = SQLiteStore(settings.database)
+    assert migrated.report(job_id).submission_id == submission.submission_id
+    assert migrated.decisions(job_id) == []
+    with sqlite3.connect(settings.database) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)

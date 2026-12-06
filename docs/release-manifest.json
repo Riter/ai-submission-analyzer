@@ -1,0 +1,91 @@
+{
+  "run_id": "01c652cc0af447b4bb80a8fff83ebe49",
+  "model_id": "m-40d47da5b69c484c84e9c5df3960461a",
+  "feature_schema_version": "pair-1",
+  "seed": 42,
+  "corpus": {
+    "sha256:assignments.json": "sha256:41b60bf85ad36ca235994e139608e196bf09fa1c2be18cae947a61fecb5f146f",
+    "sha256:submissions.jsonl": "sha256:e7f46932a128c9238716e3a4ddf19b411d4fec653b2736b69d1c634b964fa594",
+    "sha256:provenance.jsonl": "sha256:72bf37f1d97174f22c256028aed5c303fb057939082815c9a09a1dfb6110f800",
+    "sha256:pairs.jsonl": "sha256:cccc01840daaae6bb1b8cfcea0317b9e8af21ed2f783b426be4009ab11e09ad7",
+    "sha256:split.json": "sha256:398a7fd2967f9ab23e79f8f888942c7b513dabf40a4d7136df1dcf38c442d60c"
+  },
+  "model_files": {
+    "MLmodel": "sha256:1d233777bd60a267d9893d11d4132bacb341e2c15a60e42c1ded6c87af46a18c",
+    "conda.yaml": "sha256:4005087f0be61f7714e2edf93784b59480c9191f0bde3736c73a3ce9b0208400",
+    "model.skops": "sha256:5d3f4053839ba8fdd84104cc2b04df0c71963e2c03c8b2605d9632a335359909",
+    "python_env.yaml": "sha256:eda14193f0f7e21f2e7c0531b88475b33371a10940c55174cf16fef8e8cf15b5",
+    "requirements.txt": "sha256:2c2c56d03562db584b8b8c1b38f2c4b2c5997e5f88400ca9d4e2786a301a03fd"
+  },
+  "archive_sha256": "sha256:0710acddd705f89e846f96a53cb60e3a883bead511fb9f49713d0fae4995db4f",
+  "dependency_lock_sha256": "sha256:3193abfe03a12d50c2baefdedf04c779b7ba4ff51389a37fd25038334d183cf6",
+  "python": "3.13.11",
+  "platform": "Linux-6.10.14-linuxkit-aarch64-with-glibc2.36",
+  "repeats": 3,
+  "regression": {
+    "threshold:jaccard": {
+      "lab2": {
+        "confusion_matrix": {
+          "tp": 17,
+          "fp": 0,
+          "fn": 3,
+          "tn": 35
+        },
+        "precision": 1.0,
+        "recall": 0.85,
+        "f1": 0.918919,
+        "undetermined": 0,
+        "undetermined_share": 0.0,
+        "total": 55
+      },
+      "release": {
+        "confusion_matrix": {
+          "tp": 17,
+          "fp": 0,
+          "fn": 3,
+          "tn": 35
+        },
+        "precision": 1.0,
+        "recall": 0.85,
+        "f1": 0.918919,
+        "undetermined": 0,
+        "undetermined_share": 0.0,
+        "total": 55
+      },
+      "changed_pairs": [],
+      "median_wall_seconds": 0.027987
+    },
+    "classifier:logistic_regression": {
+      "lab2": {
+        "confusion_matrix": {
+          "tp": 18,
+          "fp": 0,
+          "fn": 2,
+          "tn": 35
+        },
+        "precision": 1.0,
+        "recall": 0.9,
+        "f1": 0.947368,
+        "undetermined": 0,
+        "undetermined_share": 0.0,
+        "total": 55
+      },
+      "release": {
+        "confusion_matrix": {
+          "tp": 18,
+          "fp": 0,
+          "fn": 2,
+          "tn": 35
+        },
+        "precision": 1.0,
+        "recall": 0.9,
+        "f1": 0.947368,
+        "undetermined": 0,
+        "undetermined_share": 0.0,
+        "total": 55
+      },
+      "changed_pairs": [],
+      "median_wall_seconds": 0.039305
+    }
+  }
+}

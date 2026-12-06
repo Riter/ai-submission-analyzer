@@ -11,7 +11,7 @@
 | 1 | Приём работ и расширяемые анализаторы | [docs/reports/lab-1.md](docs/reports/lab-1.md) |
 | 2 | Анализ сходства и оценка качества | [docs/reports/lab-2.md](docs/reports/lab-2.md) |
 | 3 | Конкурентная обработка и состояние системы | [docs/reports/lab-3.md](docs/reports/lab-3.md) |
-| 4 | Отказы и восстановление, этап А | [docs/reports/lab-4.md](docs/reports/lab-4.md) |
+| 4 | Надёжность, ручной разбор и релиз | [docs/reports/lab-4.md](docs/reports/lab-4.md) |
 
 ## Установка
 
@@ -146,6 +146,71 @@ submission-analyzer diagnostics --db out/api.sqlite3
 python -m pytest -q tests/test_reliability.py -k process_crash
 python scripts/benchmark_reliability.py
 ```
+
+## Релиз 1.0 через Docker Compose (ЛР 4, этап Б)
+
+Из корня репозитория с запущенным Docker Desktop:
+
+```bash
+python3 scripts/demo_release.py prepare --directory out/compose-demo
+export SUBMISSION_AUTH_FILE=./out/compose-demo/auth.json
+docker compose build api
+docker compose up -d --wait --pull never --no-build api
+python3 scripts/demo_release.py run --directory out/compose-demo
+docker compose up -d --wait --pull never --no-build --force-recreate api
+python3 scripts/demo_release.py verify --directory out/compose-demo
+```
+
+`prepare` создаёт локальные учебные токены и оставляет существующий файл нетронутым.
+`run` отправляет две синтетические сдачи, ждёт отчёта, записывает два решения
+преподавателя и читает последнее пояснение от имени студента. `verify` повторяет чтение
+после пересоздания API. Запуск использует собранный образ.
+Для сборки образа с нуля нужен доступ к реестрам образов и PyPI. `docker compose down`
+останавливает сервисы, сохраняя именованные тома.
+
+### Проверка baseline без внешней сети
+
+В отдельном Compose-проекте добавьте файл `compose.offline.yaml` и выведите запросы
+внутрь контейнера. Если основной проект уже использует порт 8000, остановите его
+перед проверкой. Используйте тот же файл токенов:
+
+```bash
+docker compose -p offline-demo -f compose.yaml -f compose.offline.yaml up -d --wait --pull never --no-build api
+docker compose -p offline-demo -f compose.yaml -f compose.offline.yaml exec -T api \
+  sh -ec 'mkdir -p /data/demo; ln -sf /run/secrets/auth.json /data/demo/auth.json; python scripts/demo_release.py run --directory /data/demo'
+docker compose -p offline-demo -f compose.yaml -f compose.offline.yaml up -d --wait --pull never --no-build --force-recreate api
+docker compose -p offline-demo -f compose.yaml -f compose.offline.yaml exec -T api \
+  python scripts/demo_release.py verify --directory /data/demo
+```
+
+### Локальная модель и MLflow
+
+После сборки образа используйте свежий MLflow-том для создания release-bundle:
+
+```bash
+mkdir -p out/release
+docker compose run --rm --no-deps -v "$PWD/out/release:/release" api \
+  python scripts/release_model.py --output /release
+export SUBMISSION_MLFLOW_RUN=$(python3 -c 'import json; print(json.load(open("out/release/release-manifest.json"))["run_id"])')
+docker compose --profile ml up -d --wait --pull never --no-build
+python3 scripts/demo_release.py run --directory out/compose-demo --analyzer classifier:logistic_regression
+```
+
+UI MLflow открывается на `http://127.0.0.1:5000`. В `out/release` находятся архив
+выбранного run и манифест с идентификаторами, хешами и попарной регрессией на `eval`.
+Для запуска с проверенным артефактом из репозитория сравните SHA-256 архива с
+`archive_sha256` в манифесте и распакуйте его в пустой MLflow-том:
+
+```bash
+shasum -a 256 release/mlflow-release-1.0.tar.gz
+docker compose run --rm --no-deps -v "$PWD/release:/release:ro" api \
+  sh -ec 'test ! -e /mlflow/release-1.0/mlflow.db; mkdir -p /mlflow/release-1.0; tar -xzf /release/mlflow-release-1.0.tar.gz -C /mlflow/release-1.0'
+```
+
+Затем задайте `SUBMISSION_MLFLOW_RUN` из `docs/release-manifest.json` и запустите ML-профиль.
+Идентификаторы и хеши проверенного релизного run зафиксированы в [манифесте](docs/release-manifest.json).
+Повторное обучение на тех же данных выдаёт новый run с собственным манифестом.
+Политика устаревания артефактов и fallback действует для обоих способов установки.
 
 ## Данные
 

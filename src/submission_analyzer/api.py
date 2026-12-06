@@ -9,13 +9,16 @@ import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 from fastapi import Body, Depends, FastAPI, Header, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 from submission_analyzer.adapters.auth import LocalAuth, Principal
 from submission_analyzer.adapters.loaders import load_assignments
@@ -24,6 +27,7 @@ from submission_analyzer.analysis.executor import AnalysisExecutor, AnalysisJob,
 from submission_analyzer.analysis.reliability import RetryPolicy
 from submission_analyzer.analysis.service import AnalysisService
 from submission_analyzer.core.config import load_config
+from submission_analyzer.core.decisions import DecisionOutcome, TeacherDecision
 from submission_analyzer.core.errors import ConflictError, ErrorDetail, SchemaError
 from submission_analyzer.core.models import Submission
 from submission_analyzer.ingestion.validation import validate_record
@@ -59,6 +63,13 @@ class APISettings:
             max_model_age_days=int(os.environ.get("SUBMISSION_MODEL_MAX_AGE_DAYS", "90")),
             max_model_input_bytes=int(os.environ.get("SUBMISSION_MODEL_MAX_INPUT_BYTES", "65536")),
         )
+
+
+class DecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: DecisionOutcome
+    rationale: str = ""
 
 
 class APIError(Exception):
@@ -205,7 +216,43 @@ def create_app(
     ) -> list[dict]:
         accessible(request, identity, submission_id)
         reports = await asyncio.to_thread(request.app.state.store.reports, submission_id)
-        return [report.to_dict() | {"job_id": job_id} for job_id, report in reports]
+        return [report.to_dict() | {"job_id": job_id, "report_id": job_id} for job_id, report in reports]
+
+    def check_report(request: Request, identity: Principal, report_id: str) -> None:
+        submission_id = request.app.state.store.report_submission_id(report_id)
+        if submission_id is None:
+            raise _not_found()
+        accessible(request, identity, submission_id)
+
+    @app.post("/reports/{report_id}/decisions", status_code=201)
+    async def create_decision(
+        request: Request, report_id: str, body: DecisionInput, identity: Principal = Depends(principal),
+    ) -> dict:
+        check_report(request, identity, report_id)
+        if identity.role != "teacher":
+            raise APIError(403, "teacher_required", "only teachers can record decisions")
+        try:
+            decision = TeacherDecision(
+                str(uuid4()), report_id, identity.identifier, body.outcome, body.rationale.strip(), datetime.now(UTC),
+            )
+        except ValueError:
+            raise APIError(422, "rationale_required", "policy_violation requires a rationale", "rationale") from None
+        request.app.state.store.add_decision(decision)
+        return asdict(decision)
+
+    @app.get("/reports/{report_id}/decisions")
+    async def report_decisions(
+        request: Request, report_id: str, identity: Principal = Depends(principal),
+    ) -> list[dict]:
+        check_report(request, identity, report_id)
+        student = identity.role == "student"
+        decisions = await asyncio.to_thread(request.app.state.store.decisions, report_id, latest=student)
+        if student:
+            return [
+                {"outcome": item.outcome, "rationale": item.rationale, "created_at": item.created_at}
+                for item in decisions
+            ]
+        return [asdict(item) for item in decisions]
 
     @app.post("/jobs/{job_id}/cancel")
     async def cancel(request: Request, job_id: str, identity: Principal = Depends(principal)) -> dict:

@@ -1,0 +1,3 @@
+networks:
+  local:
+    internal: true
